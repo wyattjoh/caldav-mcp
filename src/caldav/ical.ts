@@ -106,6 +106,173 @@ const fromIcalDate = (s: string): string => {
   return `${m[1]}-${m[2]}-${m[3]}`;
 };
 
+const DAY_MS = 86_400_000;
+const WEEKDAYS = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"] as const;
+
+const offsetFormatters = new Map<string, Intl.DateTimeFormat>();
+
+// Returns the UTC offset in minutes for `tz` at instant `ms`, or undefined when
+// the runtime cannot resolve the zone (for example Windows zone names).
+const offsetMinutesAt = (tz: string, ms: number): number | undefined => {
+  let fmt = offsetFormatters.get(tz);
+  if (!fmt) {
+    try {
+      fmt = new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "longOffset" });
+    } catch {
+      return undefined;
+    }
+    offsetFormatters.set(tz, fmt);
+  }
+  const name = fmt.formatToParts(new Date(ms)).find((p) => p.type === "timeZoneName")?.value;
+  if (!name) return undefined;
+  if (name === "GMT" || name === "UTC") return 0;
+  const m = /^GMT([+-])(\d{2}):?(\d{2})?$/.exec(name);
+  if (!m) return undefined;
+  const sign = m[1] === "-" ? -1 : 1;
+  return sign * (Number(m[2]) * 60 + Number(m[3] ?? "0"));
+};
+
+type Transition = { at: number; from: number; to: number };
+
+const transitionsInYear = (tz: string, year: number): Transition[] => {
+  const out: Transition[] = [];
+  const end = Date.UTC(year + 1, 0, 1);
+  let t = Date.UTC(year, 0, 1);
+  let prev = offsetMinutesAt(tz, t);
+  if (prev === undefined) return out;
+  while (t < end) {
+    const next = Math.min(t + DAY_MS, end);
+    const off = offsetMinutesAt(tz, next);
+    if (off === undefined) return out;
+    if (off !== prev) {
+      // Binary search to the minute: offset at `lo` is `prev`, at `hi` is `off`.
+      let lo = t;
+      let hi = next;
+      while (hi - lo > 60_000) {
+        const mid = lo + Math.floor((hi - lo) / 120_000) * 60_000;
+        if (offsetMinutesAt(tz, mid) === prev) lo = mid;
+        else hi = mid;
+      }
+      out.push({ at: hi, from: prev, to: off });
+    }
+    prev = off;
+    t = next;
+  }
+  return out;
+};
+
+const fmtOffset = (minutes: number): string => {
+  const sign = minutes < 0 ? "-" : "+";
+  const abs = Math.abs(minutes);
+  return `${sign}${pad(Math.floor(abs / 60))}${pad(abs % 60)}`;
+};
+
+// Wall-clock onset of a transition, expressed in the offset in effect before it
+// (RFC 5545 section 3.6.5: observance DTSTART is local time in TZOFFSETFROM).
+const onset = (tr: Transition): Date => new Date(tr.at + tr.from * 60_000);
+
+const icalLocal = (d: Date): string =>
+  d.getUTCFullYear().toString() +
+  pad(d.getUTCMonth() + 1) +
+  pad(d.getUTCDate()) +
+  "T" +
+  pad(d.getUTCHours()) +
+  pad(d.getUTCMinutes()) +
+  pad(d.getUTCSeconds());
+
+type YearlyRule = { month: number; nth: number; weekday: number; time: string };
+
+const daysInMonth = (year: number, month0: number): number =>
+  new Date(Date.UTC(year, month0 + 1, 0)).getUTCDate();
+
+const ruleFor = (tr: Transition): YearlyRule => {
+  const d = onset(tr);
+  const day = d.getUTCDate();
+  const nth = day + 7 > daysInMonth(d.getUTCFullYear(), d.getUTCMonth()) ? -1 : Math.ceil(day / 7);
+  return { month: d.getUTCMonth(), nth, weekday: d.getUTCDay(), time: icalLocal(d).slice(9) };
+};
+
+const ruleMatches = (rule: YearlyRule, tr: Transition): boolean => {
+  const other = ruleFor(tr);
+  return (
+    other.month === rule.month &&
+    other.nth === rule.nth &&
+    other.weekday === rule.weekday &&
+    other.time === rule.time
+  );
+};
+
+const observance = (tr: Transition, rrule?: YearlyRule): string[] => {
+  const kind = tr.to > tr.from ? "DAYLIGHT" : "STANDARD";
+  const lines = [
+    `BEGIN:${kind}`,
+    `DTSTART:${icalLocal(onset(tr))}`,
+    `TZOFFSETFROM:${fmtOffset(tr.from)}`,
+    `TZOFFSETTO:${fmtOffset(tr.to)}`,
+  ];
+  if (rrule) {
+    lines.push(
+      `RRULE:FREQ=YEARLY;BYMONTH=${rrule.month + 1};BYDAY=${rrule.nth}${WEEKDAYS[rrule.weekday]}`,
+    );
+  }
+  lines.push(`END:${kind}`);
+  return lines;
+};
+
+/**
+ * Builds a VTIMEZONE for `tzid` from the runtime's IANA data, covering the
+ * year of `aroundIso`. Returns undefined when the zone cannot be resolved, in
+ * which case callers fall back to a bare TZID reference.
+ *
+ * Zones whose transitions follow a stable "nth weekday of month" rule get one
+ * recurring observance per transition. Zones that do not (rule changes,
+ * non-weekday rules) get dated one-off observances over a small window.
+ */
+export const buildVTimezone = (tzid: string, aroundIso: string): string[] | undefined => {
+  const parsed = Date.parse(NAIVE_ISO.test(aroundIso) ? `${aroundIso}Z` : aroundIso);
+  if (Number.isNaN(parsed)) return undefined;
+  const year = new Date(parsed).getUTCFullYear();
+  const current = offsetMinutesAt(tzid, parsed);
+  if (current === undefined) return undefined;
+
+  const lines = ["BEGIN:VTIMEZONE", `TZID:${tzid}`];
+  const prevYear = transitionsInYear(tzid, year - 1);
+  const thisYear = transitionsInYear(tzid, year);
+  const nextYear = transitionsInYear(tzid, year + 1);
+
+  if (prevYear.length === 0 && thisYear.length === 0 && nextYear.length === 0) {
+    lines.push(
+      "BEGIN:STANDARD",
+      "DTSTART:19700101T000000",
+      `TZOFFSETFROM:${fmtOffset(current)}`,
+      `TZOFFSETTO:${fmtOffset(current)}`,
+      "END:STANDARD",
+    );
+  } else {
+    const rules = prevYear.map(ruleFor);
+    const stable =
+      prevYear.length > 0 &&
+      [thisYear, nextYear].every(
+        (trs) =>
+          trs.length === prevYear.length &&
+          trs.every(
+            (tr, i) =>
+              ruleMatches(rules[i]!, tr) &&
+              tr.from === prevYear[i]!.from &&
+              tr.to === prevYear[i]!.to,
+          ),
+      );
+    if (stable) {
+      prevYear.forEach((tr, i) => lines.push(...observance(tr, rules[i])));
+    } else {
+      for (const tr of [...prevYear, ...thisYear, ...nextYear]) lines.push(...observance(tr));
+    }
+  }
+
+  lines.push("END:VTIMEZONE");
+  return lines;
+};
+
 const attendeeLine = (a: Attendee): string => {
   const parts: string[] = ["ATTENDEE"];
   if (a.name) parts.push(`CN="${a.name.replace(/"/g, '\\"')}"`);
@@ -121,10 +288,16 @@ export const buildVEvent = (input: BuildVEventInput): string => {
     "VERSION:2.0",
     "PRODID:-//wyattjoh//caldav-mcp//EN",
     "CALSCALE:GREGORIAN",
-    "BEGIN:VEVENT",
-    `UID:${uid}`,
-    `DTSTAMP:${dtstamp}`,
   ];
+
+  // RFC 5545 section 3.2.19: every TZID parameter value MUST have a matching
+  // VTIMEZONE in the same object. Unresolvable zones keep the bare reference.
+  if (!input.allDay && input.timezone) {
+    const vtimezone = buildVTimezone(input.timezone, input.start);
+    if (vtimezone) lines.push(...vtimezone);
+  }
+
+  lines.push("BEGIN:VEVENT", `UID:${uid}`, `DTSTAMP:${dtstamp}`);
 
   if (input.allDay) {
     lines.push(`DTSTART;VALUE=DATE:${toIcalDate(input.start)}`);

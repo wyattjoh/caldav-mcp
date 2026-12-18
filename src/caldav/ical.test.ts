@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { buildVEvent, parseVEvent, foldLine, escapeText } from "./ical";
+import { buildVEvent, buildVTimezone, parseVEvent, foldLine, escapeText } from "./ical";
 
 test("escapeText escapes RFC 5545 special characters", () => {
   expect(escapeText("a,b;c\\d\ne")).toBe("a\\,b\\;c\\\\d\\ne");
@@ -168,4 +168,110 @@ test("parseVEvent handles folded lines", () => {
     "END:VCALENDAR",
   ].join("\r\n");
   expect(parseVEvent(ical).summary).toBe("This is a very long summary that was folded");
+});
+
+const unfoldedLines = (ical: string): string[] => ical.replace(/\r\n[ \t]/g, "").split("\r\n");
+
+test("buildVEvent with TZID emits a matching VTIMEZONE before the VEVENT", () => {
+  const lines = unfoldedLines(
+    buildVEvent({
+      summary: "Call",
+      start: "2026-06-05T14:00:00",
+      end: "2026-06-05T14:30:00",
+      timezone: "Europe/Paris",
+    }),
+  );
+  const begin = lines.indexOf("BEGIN:VTIMEZONE");
+  const end = lines.indexOf("END:VTIMEZONE");
+  expect(begin).toBeGreaterThan(-1);
+  expect(end).toBeLessThan(lines.indexOf("BEGIN:VEVENT"));
+  expect(lines.slice(begin, end + 1)).toEqual([
+    "BEGIN:VTIMEZONE",
+    "TZID:Europe/Paris",
+    "BEGIN:DAYLIGHT",
+    "DTSTART:20250330T020000",
+    "TZOFFSETFROM:+0100",
+    "TZOFFSETTO:+0200",
+    "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
+    "END:DAYLIGHT",
+    "BEGIN:STANDARD",
+    "DTSTART:20251026T030000",
+    "TZOFFSETFROM:+0200",
+    "TZOFFSETTO:+0100",
+    "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
+    "END:STANDARD",
+    "END:VTIMEZONE",
+  ]);
+  expect(lines).toContain("DTSTART;TZID=Europe/Paris:20260605T140000");
+});
+
+test("buildVTimezone uses nth-weekday rules for North American zones", () => {
+  const vtz = buildVTimezone("America/Edmonton", "2026-07-15T14:00:00");
+  expect(vtz).toContain("RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU");
+  expect(vtz).toContain("RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU");
+  expect(vtz).toContain("TZOFFSETTO:-0600");
+  expect(vtz).toContain("TZOFFSETTO:-0700");
+});
+
+test("buildVTimezone emits a single fixed STANDARD for zones without DST", () => {
+  expect(buildVTimezone("Asia/Kathmandu", "2026-06-05T14:00:00")).toEqual([
+    "BEGIN:VTIMEZONE",
+    "TZID:Asia/Kathmandu",
+    "BEGIN:STANDARD",
+    "DTSTART:19700101T000000",
+    "TZOFFSETFROM:+0545",
+    "TZOFFSETTO:+0545",
+    "END:STANDARD",
+    "END:VTIMEZONE",
+  ]);
+});
+
+test("buildVTimezone falls back to dated observances when the rule changes", () => {
+  // Brazil abolished DST in 2019, so no single yearly rule spans 2018 to 2020.
+  const vtz = buildVTimezone("America/Sao_Paulo", "2019-06-01T10:00:00") ?? [];
+  expect(vtz.some((l) => l.startsWith("RRULE:"))).toBe(false);
+  expect(vtz).toContain("DTSTART:20190217T000000");
+  expect(vtz.filter((l) => l === "BEGIN:STANDARD" || l === "BEGIN:DAYLIGHT")).toHaveLength(3);
+});
+
+test("buildVEvent keeps a bare TZID when the zone cannot be resolved", () => {
+  const ical = buildVEvent({
+    summary: "S",
+    start: "2026-07-15T14:00:00",
+    end: "2026-07-15T15:00:00",
+    timezone: "Pacific Standard Time",
+  });
+  expect(ical).not.toContain("BEGIN:VTIMEZONE");
+  expect(ical).toContain("DTSTART;TZID=Pacific Standard Time:20260715T140000");
+});
+
+test("buildVEvent emits no VTIMEZONE for UTC or all-day events", () => {
+  const utc = buildVEvent({
+    summary: "S",
+    start: "2026-07-15T14:00:00Z",
+    end: "2026-07-15T15:00:00Z",
+  });
+  const allDay = buildVEvent({
+    summary: "S",
+    start: "2026-07-15",
+    end: "2026-07-16",
+    allDay: true,
+    timezone: "Europe/Paris",
+  });
+  expect(utc).not.toContain("VTIMEZONE");
+  expect(allDay).not.toContain("VTIMEZONE");
+});
+
+test("parseVEvent ignores VTIMEZONE observance DTSTARTs", () => {
+  const parsed = parseVEvent(
+    buildVEvent({
+      summary: "S",
+      start: "2026-07-15T14:00:00",
+      end: "2026-07-15T15:00:00",
+      timezone: "America/Vancouver",
+    }),
+  );
+  expect(parsed.timezone).toBe("America/Vancouver");
+  expect(parsed.start).toBe("2026-07-15T14:00:00");
+  expect(parsed.end).toBe("2026-07-15T15:00:00");
 });
