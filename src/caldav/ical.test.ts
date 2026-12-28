@@ -206,11 +206,13 @@ test("buildVEvent with TZID emits a matching VTIMEZONE before the VEVENT", () =>
 });
 
 test("buildVTimezone uses nth-weekday rules for North American zones", () => {
-  const vtz = buildVTimezone("America/Edmonton", "2026-07-15T14:00:00");
+  // Not America/Edmonton: Alberta stopped changing clocks in 2026, so newer
+  // timezone data has no yearly rule for it.
+  const vtz = buildVTimezone("America/New_York", "2026-07-15T14:00:00");
   expect(vtz).toContain("RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU");
   expect(vtz).toContain("RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU");
-  expect(vtz).toContain("TZOFFSETTO:-0600");
-  expect(vtz).toContain("TZOFFSETTO:-0700");
+  expect(vtz).toContain("TZOFFSETTO:-0400");
+  expect(vtz).toContain("TZOFFSETTO:-0500");
 });
 
 test("buildVTimezone emits a single fixed STANDARD for zones without DST", () => {
