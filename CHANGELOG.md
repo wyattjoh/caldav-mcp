@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.2](https://github.com/wyattjoh/caldav-mcp/compare/caldav-mcp-v0.2.1...caldav-mcp-v0.2.2) (2026-12-28)
+
+
+### Bug Fixes
+
+* **deps:** update packages with security advisories ([6c65511](https://github.com/wyattjoh/caldav-mcp/commit/6c6551167f323eb0163cd9d1a1d235104bf904d3))
+* **ical:** emit VTIMEZONE for TZID-referenced events ([#11](https://github.com/wyattjoh/caldav-mcp/issues/11)) ([56445d5](https://github.com/wyattjoh/caldav-mcp/commit/56445d5d4ce2850a219813e81631f65c9ce7421c)), closes [#9](https://github.com/wyattjoh/caldav-mcp/issues/9)
+
 ## [0.2.1](https://github.com/wyattjoh/caldav-mcp/compare/caldav-mcp-v0.2.0...caldav-mcp-v0.2.1) (2026-04-19)
 
 
